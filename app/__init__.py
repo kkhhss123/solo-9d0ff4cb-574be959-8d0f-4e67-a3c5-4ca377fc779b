@@ -13,6 +13,7 @@ from .db import (
     init_replica,
     parse_drop_rules,
 )
+from .resetting import ResetGate, reset_databases, reset_single_database
 
 APP_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DEFAULT_DATA_DIR = os.path.join(APP_ROOT, "data")
@@ -30,6 +31,11 @@ def create_app(config: dict | None = None) -> Flask:
     )
     if config:
         app.config.update(config)
+
+    # Single-process concurrency gate: ordinary requests share (parallel OK),
+    # a full/standalone reset is exclusive so nobody observes half-reset data.
+    reset_gate = ResetGate()
+    app.extensions["reset_gate"] = reset_gate
 
     def faults() -> core.Faults:
         override = app.config.get("FAULTS")
@@ -52,22 +58,24 @@ def create_app(config: dict | None = None) -> Flask:
     @app.get("/healthz")
     def healthz():
         # Touch both databases so the check fails fast if storage is unusable.
-        with _open(primary_conn()) as primary, _open(replica_conn()) as replica:
-            core.primary_head(primary)
-            core.replica_position(replica)
+        with reset_gate.shared():
+            with _open(primary_conn()) as primary, _open(replica_conn()) as replica:
+                core.primary_head(primary)
+                core.replica_position(replica)
         return {"status": "ok"}
 
     @app.get("/")
     def index():
-        with _open(primary_conn()) as primary, _open(replica_conn()) as replica:
-            commits = core.list_commits(primary)
-            position = core.replica_position(replica)
-            head = core.primary_head(primary)
-            catalog = _catalog(primary)
-            live_counts = {
-                "primary": core.live_count(primary),
-                "replica": core.live_count(replica),
-            }
+        with reset_gate.shared():
+            with _open(primary_conn()) as primary, _open(replica_conn()) as replica:
+                commits = core.list_commits(primary)
+                position = core.replica_position(replica)
+                head = core.primary_head(primary)
+                catalog = _catalog(primary)
+                live_counts = {
+                    "primary": core.live_count(primary),
+                    "replica": core.live_count(replica),
+                }
         return render_template(
             "index.html",
             commits=commits,
@@ -86,8 +94,9 @@ def create_app(config: dict | None = None) -> Flask:
         note = request.form.get("note", "")
         try:
             change = core.Change(waybill_no=waybill_no, op="upsert", status=status, consignee=consignee)
-            with _open(primary_conn()) as primary:
-                commit_no = core.create_commit(primary, [change], note=note)
+            with reset_gate.shared():
+                with _open(primary_conn()) as primary:
+                    commit_no = core.create_commit(primary, [change], note=note)
             flash(f"主库已提交 #{commit_no}：{waybill_no} → {status}", "success")
         except core.CoreError as exc:
             flash(str(exc), "error")
@@ -101,8 +110,9 @@ def create_app(config: dict | None = None) -> Flask:
         note = request.form.get("note", "")
         try:
             change = core.Change(waybill_no=waybill_no, op="delete")
-            with _open(primary_conn()) as primary:
-                commit_no = core.create_commit(primary, [change], note=note or f"删除 {waybill_no}")
+            with reset_gate.shared():
+                with _open(primary_conn()) as primary:
+                    commit_no = core.create_commit(primary, [change], note=note or f"删除 {waybill_no}")
             flash(f"主库已提交 #{commit_no}：删除 {waybill_no}", "success")
         except core.CoreError as exc:
             flash(str(exc), "error")
@@ -113,12 +123,13 @@ def create_app(config: dict | None = None) -> Flask:
     @app.post("/primary/bulk")
     def bulk_commit():
         """Write the standard sample dataset + rule-change batch as one commit."""
-        with _open(primary_conn()) as primary:
-            head_before = core.primary_head(primary)
-            if head_before:
-                flash("示例数据仅可在主库为空时写入。", "error")
-                return redirect(url_for("index"))
-            commit_no = _seed_sample(primary)
+        with reset_gate.shared():
+            with _open(primary_conn()) as primary:
+                head_before = core.primary_head(primary)
+                if head_before:
+                    flash("示例数据仅可在主库为空时写入。", "error")
+                    return redirect(url_for("index"))
+                commit_no = _seed_sample(primary)
         flash(f"已写入示例数据，共 {commit_no} 笔提交。", "success")
         return redirect(url_for("index"))
 
@@ -129,12 +140,13 @@ def create_app(config: dict | None = None) -> Flask:
         except ValueError:
             steps = 1
         applied_commits = []
-        with _open(primary_conn()) as primary, _open(replica_conn()) as replica:
-            for _ in range(steps):
-                result = core.advance_one(primary, replica, faults())
-                if not result.applied:
-                    break
-                applied_commits.append(result.commit_no)
+        with reset_gate.shared():
+            with _open(primary_conn()) as primary, _open(replica_conn()) as replica:
+                for _ in range(steps):
+                    result = core.advance_one(primary, replica, faults())
+                    if not result.applied:
+                        break
+                    applied_commits.append(result.commit_no)
         if applied_commits:
             flash(f"备库已前进到提交 #{applied_commits[-1]}（本次 {len(applied_commits)} 批）。", "success")
         else:
@@ -143,43 +155,47 @@ def create_app(config: dict | None = None) -> Flask:
 
     @app.post("/replica/reset")
     def reset_replica():
-        _remove_db(app.config["REPLICA_DB"])
-        with _open(replica_conn()):
-            pass
-        flash("备库已重置为空库，可从第 1 批重新同步。", "info")
+        try:
+            with reset_gate.exclusive():
+                reset_single_database(app.config["REPLICA_DB"], "replica")
+        except OSError as exc:
+            flash(f"重置备库失败，原有备库数据与复制进度已保留：{exc}", "error")
+            return redirect(url_for("index"))
+        flash("备库已重置为空库，复制进度归零，可从第 1 批重新同步。", "info")
         return redirect(url_for("index"))
 
     @app.get("/reconcile")
     def reconcile_view():
-        with _open(primary_conn()) as primary, _open(replica_conn()) as replica:
-            commits = core.list_commits(primary)
-            head = core.primary_head(primary)
-            position = core.replica_position(replica)
-            default_commit = _int_arg(request.args.get("commit"), head)
-            default_lo, default_hi = _range_defaults(primary)
-            lo = request.args.get("lo", default_lo)
-            hi = request.args.get("hi", default_hi)
-            result = None
-            error = None
-            submitted = "commit" in request.args or "lo" in request.args or "hi" in request.args
-            if submitted:
-                try:
-                    wb_range = core.parse_range(lo, hi)
-                    commit_no = _int_arg(request.args.get("commit"), head)
-                    result = core.reconcile(primary, replica, commit_no, wb_range)
-                except core.CoreError as exc:
-                    error = str(exc)
-            view = dict(
-                commits=commits,
-                head=head,
-                position=position,
-                result=result,
-                error=error,
-                sel_commit=request.args.get("commit", str(default_commit)),
-                sel_lo=lo,
-                sel_hi=hi,
-                active="reconcile",
-            )
+        with reset_gate.shared():
+            with _open(primary_conn()) as primary, _open(replica_conn()) as replica:
+                commits = core.list_commits(primary)
+                head = core.primary_head(primary)
+                position = core.replica_position(replica)
+                default_commit = _int_arg(request.args.get("commit"), head)
+                default_lo, default_hi = _range_defaults(primary)
+                lo = request.args.get("lo", default_lo)
+                hi = request.args.get("hi", default_hi)
+                result = None
+                error = None
+                submitted = "commit" in request.args or "lo" in request.args or "hi" in request.args
+                if submitted:
+                    try:
+                        wb_range = core.parse_range(lo, hi)
+                        commit_no = _int_arg(request.args.get("commit"), head)
+                        result = core.reconcile(primary, replica, commit_no, wb_range)
+                    except core.CoreError as exc:
+                        error = str(exc)
+                view = dict(
+                    commits=commits,
+                    head=head,
+                    position=position,
+                    result=result,
+                    error=error,
+                    sel_commit=request.args.get("commit", str(default_commit)),
+                    sel_lo=lo,
+                    sel_hi=hi,
+                    active="reconcile",
+                )
         return render_template("reconcile.html", **view)
 
     @app.post("/reconcile/advance-and-check")
@@ -188,22 +204,25 @@ def create_app(config: dict | None = None) -> Flask:
         commit_no = _int_arg(request.form.get("commit"), 1)
         lo = request.form.get("lo", "")
         hi = request.form.get("hi", "")
-        with _open(primary_conn()) as primary, _open(replica_conn()) as replica:
-            position = core.replica_position(replica)
-            while position["applied_commit"] < commit_no:
-                result = core.advance_one(primary, replica, faults())
-                if not result.applied:
-                    break
+        with reset_gate.shared():
+            with _open(primary_conn()) as primary, _open(replica_conn()) as replica:
                 position = core.replica_position(replica)
+                while position["applied_commit"] < commit_no:
+                    result = core.advance_one(primary, replica, faults())
+                    if not result.applied:
+                        break
+                    position = core.replica_position(replica)
         return redirect(url_for("reconcile_view", commit=commit_no, lo=lo, hi=hi))
 
     @app.post("/admin/reset-all")
     def reset_all():
-        _remove_db(app.config["PRIMARY_DB"])
-        _remove_db(app.config["REPLICA_DB"])
-        with _open(primary_conn()), _open(replica_conn()):
-            pass
-        flash("主库与备库均已重置。", "info")
+        try:
+            with reset_gate.exclusive():
+                reset_databases(app.config["PRIMARY_DB"], app.config["REPLICA_DB"])
+        except OSError as exc:
+            flash(f"清空失败：存储出错，主备两库的运单、日志和复制进度均已保留。原因：{exc}", "error")
+            return redirect(url_for("index"))
+        flash("主库与备库均已清空：新提交将从第 1 批编号，备库复制进度已归零。", "info")
         return redirect(url_for("index"))
 
     if app.config.get("AUTO_SEED"):
@@ -237,15 +256,6 @@ def _back_to(request, fallback_endpoint: str):
     if target and target.startswith("/") and not target.startswith("//"):
         return target
     return url_for(fallback_endpoint)
-
-
-def _remove_db(path: str) -> None:
-    """Delete a SQLite file and its WAL sidecars (no-op when absent)."""
-    for suffix in ("", "-wal", "-shm"):
-        try:
-            os.remove(path + suffix)
-        except FileNotFoundError:
-            pass
 
 
 def _int_arg(value, default: int) -> int:
